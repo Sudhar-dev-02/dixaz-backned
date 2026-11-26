@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { today } from "./office.js";
+import { pushNotification } from "./erp.js";
 
 const text = z.string().trim().max(5000),
   date = z
@@ -73,7 +74,17 @@ export function workforceAction(v, a, action, p) {
   }
   if (action === "leaveRequest") {
     if (!employee) throw Error("Only employees may request leave");
-    const x = z.object({ from: date, to: date, reason: text.min(1) }).parse(p);
+    const x = z
+      .object({
+        from: date,
+        to: date,
+        reason: text.min(1),
+        leaveType: z
+          .enum(["Casual", "Sick", "Paid", "Unpaid", "Other"])
+          .optional()
+          .default("Casual"),
+      })
+      .parse(p);
     if (x.from < today() || x.to < x.from)
       throw Error("Choose a valid current or future leave period");
     if (
@@ -86,12 +97,22 @@ export function workforceAction(v, a, action, p) {
       )
     )
       throw Error("Leave request overlaps an existing request");
-    v.leaves.push({
+    const lr = {
       ...x,
       id: crypto.randomUUID(),
       memberId: a.memberId,
       status: "Pending",
       createdAt: stamp,
+    };
+    v.leaves.push(lr);
+    pushNotification(v, {
+      title: `Leave request from ${a.name}`,
+      message: `${x.leaveType} leave: ${x.from} to ${x.to}`,
+      category: "leave",
+      targetRole: "hr",
+      linkTab: "Attendance & Leave",
+      entityId: lr.id,
+      eventKey: `leave-req-${lr.id}`,
     });
     return v;
   }
@@ -106,6 +127,16 @@ export function workforceAction(v, a, action, p) {
     l.status = x.approve ? "Approved" : "Rejected";
     l.decision = x.note;
     l.reviewedBy = a.name;
+    l.reviewedAt = stamp;
+    pushNotification(v, {
+      title: `Leave ${l.status.toLowerCase()}`,
+      message: `${l.from} to ${l.to}${x.note ? " — " + x.note : ""}`,
+      category: "leave",
+      targetMemberId: l.memberId,
+      linkTab: "Leave",
+      entityId: l.id,
+      eventKey: `leave-dec-${l.id}-${l.status}`,
+    });
     return v;
   }
   if (action === "reviewWork") {
@@ -128,7 +159,21 @@ export function workforceAction(v, a, action, p) {
     t.reviewState = x.decision;
     t.status = x.decision === "Approved" ? "Completed" : "In progress";
     t.progress = x.decision === "Approved" ? 100 : Math.min(99, t.progress);
+    if (x.decision === "Changes requested") {
+      t.revisionCount = (Number(t.revisionCount) || 0) + 1;
+    } else if (x.decision === "Approved") {
+      t.completedAt = stamp;
+    }
     event(t, x.decision, x.note || "Work approved");
+    pushNotification(v, {
+      title: `${x.decision}: ${t.title}`,
+      message: x.note || "Your work submission was approved",
+      category: "review",
+      targetMemberId: t.assigneeId,
+      linkTab: "My tasks",
+      entityId: t.id,
+      eventKey: `review-${t.id}-${t.history.length}`,
+    });
 
     // Recalculate parent project progress & completion status
     if (t.projectId && v.projects) {
@@ -140,8 +185,10 @@ export function workforceAction(v, a, action, p) {
         );
         if (pTasks.every((tk) => tk.status === "Completed")) {
           pr.status = "Completed";
+          pr.actualCompletedAt = stamp;
         } else if (pr.status === "Completed") {
           pr.status = "Active";
+          pr.actualCompletedAt = "";
         }
       }
     }
@@ -160,6 +207,15 @@ export function workforceAction(v, a, action, p) {
     t.status = "Review";
     t.progress = 100;
     event(t, "Submitted for review", url);
+    pushNotification(v, {
+      title: `Work submitted: ${t.title}`,
+      message: `${a.name} submitted deliverable for review`,
+      category: "review",
+      targetRole: "hr",
+      linkTab: "Work board",
+      entityId: t.id,
+      eventKey: `submit-${t.id}-${t.history.length}`,
+    });
     return v;
   }
   if (t.reviewState === "Submitted")
@@ -294,6 +350,22 @@ export function workforceAction(v, a, action, p) {
   });
   t.status = x.status;
   t.progress = x.status === "Completed" ? 100 : Math.min(99, x.progress);
+  t.actualHours = Math.round(
+    v.updates
+      .filter((u) => u.taskId === t.id)
+      .reduce((n, u) => n + (Number(u.hours) || 0), 0) * 100,
+  ) / 100;
+  if (x.blocker) {
+    pushNotification(v, {
+      title: `Blocker reported: ${t.title}`,
+      message: `${a.name}: ${x.blocker}`,
+      category: "blocker",
+      targetRole: "hr",
+      linkTab: "Work board",
+      entityId: t.id,
+      eventKey: `blocker-${t.id}-${t.history.length}`,
+    });
+  }
   event(
     t,
     x.workKind === "Correction" ? "Correction completed" : "Work logged",

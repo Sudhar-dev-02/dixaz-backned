@@ -3,6 +3,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { stores } from "../models/db.js";
 import { verifyGoogleToken } from "../utils/google-token.js";
 import { HttpError } from "../utils/errors.js";
+import { verifyPassword } from "../utils/password.js";
 
 export const token = () => randomBytes(32).toString("base64url");
 export const hash = (s) =>
@@ -193,43 +194,51 @@ export function authRoutes(db, config) {
     const cleanPassword = String(password).trim();
 
     let user = null;
+    const { workspaces } = stores(db);
+    const row = await workspaces.findOne({ _id: "main" });
+    const state = row ? row.state : null;
 
-    if (
-      cleanEmail === config.adminEmail.toLowerCase() &&
-      cleanPassword === config.adminPassword
-    ) {
-      user = {
-        userId: "local:super_admin",
-        email: config.adminEmail.toLowerCase(),
-        displayName: "Super Admin",
-        fullName: "DIXAZ Super Admin",
-      };
-    } else {
-      const { workspaces } = stores(db);
-      const row = await workspaces.findOne({ _id: "main" });
-      const state = row ? row.state : null;
-      if (state) {
-        const member = state.members?.find(
-          (m) => m.email?.toLowerCase() === cleanEmail && m.active,
-        );
-        const client = state.clients?.find(
-          (c) => c.email?.toLowerCase() === cleanEmail && c.active,
-        );
+    if (cleanEmail === config.adminEmail.toLowerCase()) {
+      const adminHash = state?.settings?.adminPasswordHash;
+      const validAdmin = adminHash
+        ? verifyPassword(cleanPassword, adminHash)
+        : cleanPassword === config.adminPassword;
+      if (validAdmin) {
+        user = {
+          userId: "local:super_admin",
+          email: config.adminEmail.toLowerCase(),
+          displayName: "Super Admin",
+          fullName: "DIXAZ Super Admin",
+        };
+      }
+    } else if (state) {
+      const member = state.members?.find(
+        (m) => m.email?.toLowerCase() === cleanEmail && m.active,
+      );
+      const client = state.clients?.find(
+        (c) => c.email?.toLowerCase() === cleanEmail && c.active,
+      );
 
-        if (
-          member &&
-          cleanPassword === config.adminPassword
-        ) {
+      if (member) {
+        const effectiveHash =
+          member.passwordHash ||
+          (member.role === "client" ? client?.passwordHash : "");
+        const validMember = effectiveHash
+          ? verifyPassword(cleanPassword, effectiveHash)
+          : cleanPassword === config.adminPassword;
+        if (validMember) {
           user = {
             userId: member.userId || `local:${member.id}`,
             email: member.email.toLowerCase(),
             displayName: member.name,
             fullName: member.name,
           };
-        } else if (
-          client &&
-          cleanPassword === config.adminPassword
-        ) {
+        }
+      } else if (client) {
+        const validClient = client.passwordHash
+          ? verifyPassword(cleanPassword, client.passwordHash)
+          : cleanPassword === config.adminPassword;
+        if (validClient) {
           user = {
             userId: `local:client:${client.id}`,
             email: client.email.toLowerCase(),

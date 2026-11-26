@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "db:init": "node models/init-db.js",
-    "test": "node tests/access-check.test.js && node tests/google-check.test.js && node tests/workforce-check.test.js && node tests/operations-check.test.js && node tests/draft-edit-check.test.js",
+    "test": "node tests/access-check.test.js && node tests/google-check.test.js && node tests/workforce-check.test.js && node tests/operations-check.test.js && node tests/draft-edit-check.test.js && node tests/erp-e2e.test.js",
     "test:integration": "node tests/integration.test.js"
   },
   "dependencies": {

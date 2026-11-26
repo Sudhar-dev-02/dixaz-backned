@@ -1,6 +1,8 @@
 import { blankOps } from "./operations.js";
 import { z } from "zod";
 import { defaultServices } from "../utils/catalogue.js";
+import { DEFAULT_CLASSIFICATION_RULES, pushNotification } from "./erp.js";
+import { hashPassword } from "../utils/password.js";
 
 export const blank = () => ({
   operations: blankOps(),
@@ -17,10 +19,13 @@ export const blank = () => ({
   tasks: [],
   updates: [],
   clients: [],
+  leads: [],
   packages: [],
   documents: [],
   followups: [],
   expenses: [],
+  payrolls: [],
+  notifications: [],
   settings: {
     name: "DIXAZ",
     address: "Polur, Tiruvannamalai, Tamil Nadu 606803",
@@ -29,6 +34,7 @@ export const blank = () => ({
     gst: "",
     payment: "",
     terms: "Please mention your invoice number when making a payment.",
+    classification: { ...DEFAULT_CLASSIFICATION_RULES },
   },
   seq: 0,
 });
@@ -379,15 +385,29 @@ export function apply(s, action, input) {
           .union([z.string().regex(/^\+?[0-9 ]{10,16}$/), z.literal("")])
           .optional(),
         serviceIds: z.array(id).max(100).optional(),
+        industry: txt.optional(),
+        leadSource: txt.optional(),
+        category: txt.optional(),
+        accountManagerId: id.optional(),
+        password: z.string().max(128).optional(),
       })
       .parse(p);
     const previous = v.clients.find((c) => c.id === x.id);
-    x.onboardingDate ??= previous?.onboardingDate || "";
-    x.whatsapp ??= previous?.whatsapp || "";
-    x.serviceIds ??= previous?.serviceIds || [];
-    x.serviceIds = [...new Set(x.serviceIds)];
+    const { password, ...clientFields } = x;
+    const nextPasswordHash =
+      password && password.trim()
+        ? hashPassword(password)
+        : previous?.passwordHash;
+    clientFields.onboardingDate ??= previous?.onboardingDate || "";
+    clientFields.whatsapp ??= previous?.whatsapp || "";
+    clientFields.serviceIds ??= previous?.serviceIds || [];
+    clientFields.industry ??= previous?.industry || "";
+    clientFields.leadSource ??= previous?.leadSource || "";
+    clientFields.category ??= previous?.category || "";
+    clientFields.accountManagerId ??= previous?.accountManagerId || "";
+    clientFields.serviceIds = [...new Set(clientFields.serviceIds)];
     if (
-      x.serviceIds.some(
+      clientFields.serviceIds.some(
         (sid) =>
           !v.services.some(
             (s) =>
@@ -396,28 +416,51 @@ export function apply(s, action, input) {
       )
     )
       throw new Error("Select valid services");
-    if (x.packageId && !v.packages.some((t) => t.id === x.packageId))
+    if (clientFields.packageId && !v.packages.some((t) => t.id === clientFields.packageId))
       throw new Error("Package not found");
     if (
       v.clients.some(
-        (c) => c.email.toLowerCase() === x.email.toLowerCase() && c.id !== x.id,
+        (c) => c.email.toLowerCase() === clientFields.email.toLowerCase() && c.id !== clientFields.id,
       )
     )
       throw new Error("Email already assigned to a client");
-    const old = v.clients.findIndex((c) => c.id === x.id);
+    const old = v.clients.findIndex((c) => c.id === clientFields.id);
     const regNo =
       old >= 0
         ? v.clients[old].regNo
         : "DX-CL-" + String(++v.clientSeq).padStart(5, "0");
     const c = {
-      ...x,
+      ...previous,
+      ...clientFields,
+      ...(nextPasswordHash ? { passwordHash: nextPasswordHash } : {}),
       regNo,
-      email: x.email.toLowerCase(),
-      id: x.id || newId(),
+      email: clientFields.email.toLowerCase(),
+      id: clientFields.id || newId(),
     };
-    if (x.id && old < 0) throw new Error("Client not found");
+    if (clientFields.id && old < 0) throw new Error("Client not found");
     if (old >= 0) v.clients[old] = c;
     else v.clients.push(c);
+    v.members ??= [];
+    const existingPortal = v.members.find(
+      (m) => m.role === "client" && m.clientId === c.id,
+    );
+    if (existingPortal) {
+      existingPortal.name = c.name;
+      existingPortal.email = c.email;
+      existingPortal.active = c.active;
+      if (nextPasswordHash) existingPortal.passwordHash = nextPasswordHash;
+    } else if (nextPasswordHash) {
+      v.members.push({
+        id: newId(),
+        name: c.name,
+        email: c.email,
+        role: "client",
+        clientId: c.id,
+        designation: "Client Portal",
+        active: c.active,
+        passwordHash: nextPasswordHash,
+      });
+    }
   } else if (action === "package") {
     const x = z
       .object({
@@ -426,6 +469,7 @@ export function apply(s, action, input) {
         description: txt.min(1),
         price: amt,
         cycle: z.enum(["Monthly", "One-time"]),
+        serviceIds: z.array(id).max(100).optional().default([]),
       })
       .parse(p);
     const i = v.packages.findIndex((t) => t.id === x.id);
@@ -514,32 +558,97 @@ export function apply(s, action, input) {
     if (d.kind !== "quotation" || d.status === "Draft")
       throw new Error("Publish quotation first");
     d.status = x.status;
+    pushNotification(v, {
+      title: `Quotation ${d.number} ${x.status}`,
+      message: `${d.client?.name || "Client"} quotation marked ${x.status}`,
+      category: "quotation",
+      targetRole: "super_admin",
+      linkTab: "Quotations",
+      entityId: d.id,
+      eventKey: `quote-${d.id}-${x.status}`,
+    });
   } else if (action === "convert") {
-    const d = doc(z.object({ id }).parse(p).id);
+    const x = z
+      .object({
+        id,
+        mode: z.enum(["project", "quick_task"]).optional().default("project"),
+        assigneeId: id.optional().default(""),
+        createInvoice: z.boolean().optional().default(true),
+        workCategory: z.enum(["Small", "Medium", "Large"]).optional(),
+      })
+      .parse(p);
+    const d = doc(x.id);
     if (d.kind !== "quotation" || d.status !== "Accepted")
       throw new Error("Accept quotation before conversion");
     if (v.documents.some((t) => t.sourceId === d.id))
       throw new Error("Quotation already converted");
-    const inv = createDoc({
-      kind: "invoice",
-      clientId: d.clientId,
-      date: today(),
-      due: today(),
-      month: "",
-      workStart: d.workStart,
-      workEnd: d.workEnd,
-      description: d.description,
-      items: d.items ? structuredClone(d.items) : undefined,
-      subtotal: d.subtotal,
-      discount: d.discount,
-      tax: d.tax,
-      terms: d.terms,
-      sourceId: d.id,
-      projectId: d.projectId || "",
-      salesLeadId: d.salesLeadId || "",
-    });
-    // Seamlessly connect accepted quotation to project delivery
-    if (!v.projects.some((pr) => pr.quotationId === d.id)) {
+    let inv = null;
+    if (x.createInvoice) {
+      inv = createDoc({
+        kind: "invoice",
+        clientId: d.clientId,
+        date: today(),
+        due: today(),
+        month: "",
+        workStart: d.workStart,
+        workEnd: d.workEnd,
+        description: d.description,
+        items: d.items ? structuredClone(d.items) : undefined,
+        subtotal: d.subtotal,
+        discount: d.discount,
+        tax: d.tax,
+        terms: d.terms,
+        sourceId: d.id,
+        projectId: d.projectId || "",
+        salesLeadId: d.salesLeadId || "",
+      });
+    }
+    if (x.mode === "quick_task" && x.assigneeId) {
+      const emp = v.members.find((m) => m.id === x.assigneeId && m.role === "employee" && m.active);
+      if (!emp) throw new Error("Select an active employee for quick task conversion");
+      const newTask = {
+        id: newId(),
+        projectId: "",
+        clientId: d.clientId,
+        quotationId: d.id,
+        serviceId: d.items?.[0]?.serviceId || "",
+        serviceCode: d.items?.[0]?.code || "",
+        serviceName: d.items?.[0]?.description || "",
+        title: d.description?.split("\n")[0]?.slice(0, 120) || `Work for ${d.number}`,
+        description: d.description || `Converted from quotation ${d.number}`,
+        assigneeId: emp.id,
+        due: d.due || d.workEnd || today(),
+        priority: "Normal",
+        visible: true,
+        publicSummary: d.description || "",
+        workCategory: x.workCategory || "Small",
+        billable: true,
+        billablePrice: d.total || d.subtotal || 0,
+        status: "Pending",
+        progress: 0,
+        reviewState: "Not submitted",
+        history: [{
+          id: newId(),
+          at: new Date().toISOString(),
+          actorId: "system",
+          actorName: "System",
+          kind: "Converted from quotation",
+          note: `Created from accepted quotation ${d.number}`,
+          status: "Pending",
+          progress: 0,
+        }],
+      };
+      v.tasks.push(newTask);
+      pushNotification(v, {
+        title: `New task assigned: ${newTask.title}`,
+        message: `Assigned from quotation ${d.number}`,
+        category: "task",
+        targetMemberId: emp.id,
+        linkTab: "My tasks",
+        entityId: newTask.id,
+        eventKey: `task-assign-${newTask.id}`,
+      });
+    } else if (!v.projects.some((pr) => pr.quotationId === d.id)) {
       const clientObj = v.clients.find((c) => c.id === d.clientId);
       const newProj = {
         id: newId(),
@@ -550,12 +659,23 @@ export function apply(s, action, input) {
         visible: true,
         status: "Active",
         budget: d.subtotal || 0,
+        contractValue: d.total || d.subtotal || 0,
         quotationId: d.id,
         salesLeadId: d.salesLeadId || "",
         progress: 0,
+        milestones: (d.items || []).length
+          ? d.items.map((it) => ({
+              id: newId(),
+              title: it.description,
+              due: d.due || d.workEnd || today(),
+              amount: Number(it.amount) || 0,
+              status: "Pending",
+              deliverableRequired: true,
+            }))
+          : [],
       };
       v.projects.push(newProj);
-      inv.projectId = newProj.id;
+      if (inv) inv.projectId = newProj.id;
       d.projectId = newProj.id;
     }
   } else if (action === "expense") {
@@ -596,10 +716,20 @@ export function apply(s, action, input) {
       throw new Error("Publish invoice before recording payment");
     if (x.amount > balance(d))
       throw new Error("Payment exceeds pending balance");
-    d.payments.push({
+    const payItem = {
       ...x,
       id: newId(),
       amount: Math.round(x.amount * 100) / 100,
+    };
+    d.payments.push(payItem);
+    pushNotification(v, {
+      title: `Payment received: ₹${payItem.amount.toLocaleString("en-IN")}`,
+      message: `${d.client?.name || "Client"} · ${d.number} (${x.mode})`,
+      category: "payment",
+      targetRole: "super_admin",
+      linkTab: "Payments",
+      entityId: d.id,
+      eventKey: `pay-${payItem.id}`,
     });
   } else if (action === "followup") {
     const x = z
@@ -648,8 +778,23 @@ export function apply(s, action, input) {
         upi: z.string().trim().max(150).optional(),
         website: z.string().trim().max(200).optional(),
         paymentQrId: id.optional(),
+        classification: z
+          .object({
+            smallMaxHours: z.coerce.number().min(1).max(200).default(8),
+            smallMaxDeliverables: z.coerce.number().min(1).max(50).default(2),
+            smallMaxValue: z.coerce.number().min(0).max(10000000).default(15000),
+            mediumMaxHours: z.coerce.number().min(1).max(1000).default(40),
+            mediumMaxDeliverables: z.coerce.number().min(1).max(100).default(6),
+            mediumMaxValue: z.coerce.number().min(0).max(100000000).default(75000),
+            autoAllocate: z.boolean().optional().default(false),
+            approvalDiscountThreshold: z.coerce.number().min(0).max(100).optional().default(20),
+          })
+          .optional(),
       })
       .parse(p);
+    if (!v.settings.classification) {
+      v.settings.classification = { ...DEFAULT_CLASSIFICATION_RULES };
+    }
     if (
       v.settings.paymentQrId &&
       !v.assets.some(
@@ -732,6 +877,135 @@ export function apply(s, action, input) {
         terms: v.settings.terms,
         recurringKey: c.id + ":" + month,
       });
+    }
+    for (const pr of v.projects || []) {
+      const c = v.clients.find((x) => x.id === pr.clientId);
+      if (
+        !c?.active ||
+        !pr.recurring ||
+        pr.status === "Cancelled" ||
+        pr.status === "Completed" ||
+        !(Number(pr.contractValue || pr.budget) > 0)
+      )
+        continue;
+      const key = `proj:${pr.id}:${month}`;
+      if (v.documents.some((d) => d.recurringKey === key || d.recurringKey === c.id + ":" + month))
+        continue;
+      createDoc({
+        kind: "invoice",
+        clientId: c.id,
+        projectId: pr.id,
+        date: now,
+        due: now,
+        month,
+        workStart: month + "-01",
+        workEnd: new Date(
+          Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0),
+        )
+          .toISOString()
+          .slice(0, 10),
+        description: `Monthly Retainer — ${pr.name}`,
+        subtotal: Number(pr.contractValue || pr.budget),
+        discount: 0,
+        tax: 0,
+        terms: v.settings.terms,
+        recurringKey: key,
+      });
+    }
+  } else if (action === "lead") {
+    const x = z
+      .object({
+        id: id.optional(),
+        name: txt.min(1),
+        company: txt.optional().default(""),
+        contact: txt.optional().default(""),
+        email: z.union([z.string().email(), z.literal("")]).optional().default(""),
+        phone: txt.optional().default(""),
+        whatsapp: txt.optional().default(""),
+        industry: txt.optional().default(""),
+        source: txt.optional().default("Direct"),
+        category: txt.optional().default("Standard"),
+        assignedTo: id.optional().default(""),
+        stage: z
+          .enum([
+            "New Lead",
+            "Contacted",
+            "Requirement Collected",
+            "Quotation Sent",
+            "Negotiation",
+            "Won",
+            "Lost",
+          ])
+          .optional()
+          .default("New Lead"),
+        estimatedValue: amt.optional().default(0),
+        serviceIds: z.array(id).max(100).optional().default([]),
+        notes: txt.optional().default(""),
+        nextFollowUpDate: z.union([date, z.literal("")]).optional().default(""),
+      })
+      .parse(p);
+    v.leads ??= [];
+    const oldIdx = v.leads.findIndex((l) => l.id === x.id);
+    const prev = oldIdx >= 0 ? v.leads[oldIdx] : null;
+    const item = {
+      ...prev,
+      ...x,
+      email: x.email ? x.email.toLowerCase() : "",
+      id: prev?.id || newId(),
+      createdAt: prev?.createdAt || new Date().toISOString(),
+    };
+    if (oldIdx >= 0) v.leads[oldIdx] = item;
+    else {
+      v.leads.push(item);
+      pushNotification(v, {
+        title: `New lead: ${item.company || item.name}`,
+        message: `${item.source} · Est. ₹${item.estimatedValue.toLocaleString("en-IN")}`,
+        category: "lead",
+        targetRole: "super_admin",
+        linkTab: "CRM / Leads",
+        entityId: item.id,
+        eventKey: `lead-new-${item.id}`,
+      });
+    }
+  } else if (action === "convertLead") {
+    const x = z.object({ id: id.min(1) }).parse(p);
+    v.leads ??= [];
+    const lead = v.leads.find((l) => l.id === x.id);
+    if (!lead) throw new Error("Lead not found");
+    if (lead.clientId && v.clients.some((c) => c.id === lead.clientId)) {
+      throw new Error("Lead already converted to client");
+    }
+    const email = (lead.email || `${lead.id.slice(0, 8)}@client.dixaz.local`).toLowerCase();
+    const existingClient = v.clients.find((c) => c.email.toLowerCase() === email);
+    if (existingClient) {
+      lead.clientId = existingClient.id;
+      lead.stage = "Won";
+    } else {
+      const regNo = "DX-CL-" + String(++v.clientSeq).padStart(5, "0");
+      const newClient = {
+        id: newId(),
+        regNo,
+        name: lead.company || lead.name,
+        contact: lead.contact || lead.name,
+        email,
+        phone: (lead.phone && /^\+?[0-9 ]{10,16}$/.test(lead.phone)) ? lead.phone : "9000000000",
+        whatsapp: lead.whatsapp || lead.phone || "",
+        address: "",
+        gst: "",
+        packageId: "",
+        billingDay: 1,
+        active: true,
+        notes: lead.notes || "",
+        onboardingDate: today(),
+        serviceIds: lead.serviceIds || [],
+        industry: lead.industry || "",
+        leadSource: lead.source || "",
+        category: lead.category || "",
+        accountManagerId: lead.assignedTo || "",
+      };
+      v.clients.push(newClient);
+      lead.clientId = newClient.id;
+      lead.stage = "Won";
     }
   } else throw new Error("Unknown action");
   return v;

@@ -3,6 +3,13 @@ import { workforceAction } from "../services/workforce.js";
 import { z } from "zod";
 import { blank, apply, today } from "../services/office.js";
 import { defaultServices } from "./catalogue.js";
+import {
+  DEFAULT_CLASSIFICATION_RULES,
+  findOverlappingLeave,
+  pushNotification,
+  calculatePayrollDraft,
+} from "../services/erp.js";
+import { hashPassword } from "./password.js";
 
 export function normalize(s) {
   const v = {
@@ -16,6 +23,17 @@ export function normalize(s) {
     tasks: s.tasks || [],
     updates: s.updates || [],
     expenses: s.expenses || [],
+    leads: s.leads || [],
+    payrolls: s.payrolls || [],
+    notifications: s.notifications || [],
+    settings: {
+      ...blank().settings,
+      ...(s.settings || {}),
+      classification: {
+        ...DEFAULT_CLASSIFICATION_RULES,
+        ...(s.settings?.classification || {}),
+      },
+    },
   };
   v.employeeSeq = Math.max(
     s.employeeSeq || 0,
@@ -63,19 +81,41 @@ export function normalize(s) {
     serviceIds: c.serviceIds || [],
     regNo: c.regNo || "DX-CL-" + String(++v.clientSeq).padStart(5, "0"),
   }));
-  v.tasks = v.tasks.map((t) => ({
-    ...t,
-    history: t.history || [],
-    referenceUrl: t.referenceUrl || "",
-    status: t.status === "To do" ? "Pending" : t.status,
-  }));
+  v.tasks = v.tasks.map((t) => {
+    const loggedHours = Math.round(
+      v.updates
+        .filter((u) => u.taskId === t.id)
+        .reduce((n, u) => n + (Number(u.hours) || 0), 0) * 100,
+    ) / 100;
+    return {
+      ...t,
+      history: t.history || [],
+      referenceUrl: t.referenceUrl || "",
+      status: t.status === "To do" ? "Pending" : t.status,
+      workCategory: t.workCategory || (t.projectId ? "Medium" : "Small"),
+      clientId: t.clientId || "",
+      estimatedHours: Number(t.estimatedHours) || 0,
+      actualHours: Number(t.actualHours) || loggedHours,
+      billable: t.billable !== false,
+      billablePrice: Number(t.billablePrice) || 0,
+      costRate: Number(t.costRate) || 0,
+      deliverables: t.deliverables || [],
+      assignmentHistory: t.assignmentHistory || [],
+      revisionCount: Number(t.revisionCount) || 0,
+    };
+  });
   v.projects = (v.projects || []).map((p) => {
     const pTasks = v.tasks.filter((t) => t.projectId === p.id);
+    const milestones = p.milestones || [];
     const computedProgress = pTasks.length
       ? Math.round(
           pTasks.reduce((sum, t) => sum + (t.progress || 0), 0) / pTasks.length,
         )
-      : (p.progress || 0);
+      : milestones.length
+        ? Math.round(
+            (milestones.filter((m) => m.status === "Completed").length / milestones.length) * 100,
+          )
+        : (p.progress || 0);
     const allDone = pTasks.length > 0 && pTasks.every((t) => t.status === "Completed");
     const computedStatus = allDone
       ? "Completed"
@@ -84,8 +124,14 @@ export function normalize(s) {
       ...p,
       status: computedStatus,
       budget: Number(p.budget) || 0,
+      contractValue: Number(p.contractValue || p.budget) || 0,
       quotationId: p.quotationId || "",
       salesLeadId: p.salesLeadId || "",
+      projectManagerId: p.projectManagerId || "",
+      teamIds: p.teamIds || [],
+      serviceIds: p.serviceIds || [],
+      milestones,
+      recurring: Boolean(p.recurring),
       progress: computedProgress,
     };
   });
@@ -130,8 +176,24 @@ export function actorFor(s, user, owner) {
     !["hr", "employee", "client"].includes(m.role) ||
     (m.role === "client" &&
       !s.clients.some((c) => c.id === m.clientId && c.active))
-  )
+  ) {
+    const directClient = s.clients?.find(
+      (c) =>
+        c.active &&
+        user.email &&
+        c.email.toLowerCase() === user.email.toLowerCase(),
+    );
+    if (directClient) {
+      return {
+        role: "client",
+        memberId: "client-" + directClient.id,
+        name: directClient.name,
+        email: directClient.email,
+        clientId: directClient.id,
+      };
+    }
     return null;
+  }
   return {
     role: m.role,
     memberId: m.id,
@@ -142,7 +204,26 @@ export function actorFor(s, user, owner) {
 }
 
 export function filtered(s, a) {
-  if (a.role === "super_admin") return s;
+  const stripMemberSecret = (m) => {
+    const { passwordHash, ...rest } = m;
+    return { ...rest, hasPassword: Boolean(passwordHash) };
+  };
+  const stripClientSecret = (c) => {
+    const { passwordHash, ...rest } = c;
+    return { ...rest, hasPassword: Boolean(passwordHash) };
+  };
+  const stripSettingsSecret = (st) => {
+    const { adminPasswordHash, ...rest } = st || {};
+    return { ...rest, hasAdminPassword: Boolean(adminPasswordHash) };
+  };
+  if (a.role === "super_admin") {
+    return {
+      ...s,
+      members: (s.members || []).map(stripMemberSecret),
+      clients: (s.clients || []).map(stripClientSecret),
+      settings: stripSettingsSecret(s.settings),
+    };
+  }
   const v = blank();
   v.operations = opsView(s.operations || blankOps(), a);
   v.services = [];
@@ -158,17 +239,28 @@ export function filtered(s, a) {
     terms: "",
   };
   const safeMember = (m) => ({
-    ...m,
+    ...stripMemberSecret(m),
     userId: undefined,
   });
+  const roleNotifs = (role, memberId, clientId) =>
+    (s.notifications || []).filter(
+      (n) =>
+        (!n.targetRole && !n.targetMemberId && !n.targetClientId) ||
+        (n.targetRole && n.targetRole === role) ||
+        (n.targetMemberId && n.targetMemberId === memberId) ||
+        (n.targetClientId && n.targetClientId === clientId),
+    );
   if (a.role === "hr") {
     Object.assign(v, {
       services: s.services,
       clients: s.clients,
+      leads: s.leads || [],
       packages: s.packages,
       documents: s.documents,
       followups: s.followups,
       expenses: s.expenses || [],
+      payrolls: s.payrolls || [],
+      notifications: roleNotifs("hr", a.memberId, ""),
       settings: s.settings,
       requests: s.requests.filter((r) => r.requestedBy === a.memberId),
     });
@@ -194,19 +286,29 @@ export function filtered(s, a) {
       history: [],
     }));
     v.members = s.members.filter((m) => m.id === a.memberId).map(safeMember);
-    v.tasks = s.tasks.filter((t) => t.assigneeId === a.memberId);
+    v.tasks = s.tasks
+      .filter((t) => t.assigneeId === a.memberId)
+      .map((t) => ({
+        ...t,
+        billablePrice: 0,
+        costRate: 0,
+        clientName: s.clients.find((c) => c.id === t.clientId)?.name || "",
+      }));
     v.projects = s.projects
       .filter((p) => v.tasks.some((t) => t.projectId === p.id))
       .map((p) => ({
         ...p,
         clientId: "",
         description: "",
+        budget: 0,
+        contractValue: 0,
         clientName: s.clients.find((c) => c.id === p.clientId)?.name || "",
       }));
     v.updates = s.updates.filter((u) => u.memberId === a.memberId);
     v.leaves = (s.leaves || []).filter((l) => l.memberId === a.memberId);
     v.timers = (s.timers || []).filter((t) => t.memberId === a.memberId);
     v.readNotices = { [a.memberId]: s.readNotices?.[a.memberId] || [] };
+    v.notifications = roleNotifs("employee", a.memberId, "");
     return v;
   }
   const c = s.clients.find((c) => c.id === a.clientId);
@@ -225,9 +327,15 @@ export function filtered(s, a) {
       history: [],
     }));
   v.packages = s.packages.filter((p) => p.id === c.packageId);
-  v.projects = s.projects.filter((p) => p.clientId === c.id && p.visible);
+  v.projects = s.projects
+    .filter((p) => p.clientId === c.id && p.visible)
+    .map((p) => ({ ...p, budget: 0 }));
   v.tasks = s.tasks
-    .filter((t) => t.visible && v.projects.some((p) => p.id === t.projectId))
+    .filter(
+      (t) =>
+        t.visible &&
+        (t.clientId === c.id || v.projects.some((p) => p.id === t.projectId)),
+    )
     .map((t) => ({
       ...t,
       description: "",
@@ -236,6 +344,8 @@ export function filtered(s, a) {
       history: [],
       submissionUrl: "",
       reviewState: undefined,
+      billablePrice: 0,
+      costRate: 0,
     }));
   v.documents = s.documents
     .filter((d) => d.clientId === c.id && d.status !== "Draft")
@@ -244,6 +354,7 @@ export function filtered(s, a) {
       client: { ...d.client, notes: "" },
       payments: d.payments.map((p) => ({ ...p, reference: "" })),
     }));
+  v.notifications = roleNotifs("client", "", c.id);
   return v;
 }
 
@@ -524,8 +635,15 @@ export function applyAuthorized(s, a, action, p) {
         salaryType: z.enum(["Monthly", "Hourly"]).optional().default("Monthly"),
         phone: text.optional().default(""),
         joiningDate: z.union([date, z.literal("")]).optional().default(""),
+        department: text.optional().default(""),
+        employmentType: text.optional().default("On-role"),
+        skills: z.union([z.array(text), text]).optional().default([]),
+        password: z.string().max(128).optional(),
       })
       .parse(p);
+    if (typeof x.skills === "string") {
+      x.skills = x.skills.split(",").map((s) => s.trim()).filter(Boolean);
+    }
     const old = v.members.find((m) => m.id === x.id);
     if (x.id && !old) throw new Error("Member not found");
     if (
@@ -538,27 +656,62 @@ export function applyAuthorized(s, a, action, p) {
       if (!c || c.email.toLowerCase() !== x.email)
         throw new Error("Client login email must match the selected client");
     } else x.clientId = "";
-    const salary = Number(x.salary) || 0;
-    const salaryType = x.salaryType || "Monthly";
+    const { password, ...memberFields } = x;
+    const passwordHash =
+      password && password.trim()
+        ? hashPassword(password)
+        : old?.passwordHash;
+    const salary = Number(memberFields.salary) || 0;
+    const salaryType = memberFields.salaryType || "Monthly";
     const hourlyRate = salary
       ? Math.round(salary / (salaryType === "Hourly" ? 1 : 200))
       : 0;
     const member = {
       ...old,
-      ...x,
+      ...memberFields,
+      ...(passwordHash ? { passwordHash } : {}),
       salary,
       salaryType,
       hourlyRate,
       id: old?.id || crypto.randomUUID(),
       employeeCode:
         old?.employeeCode ||
-        (x.role !== "client"
+        (memberFields.role !== "client"
           ? "DIXAZ" + String(++v.employeeSeq).padStart(5, "0")
           : undefined),
-      userId: old?.email === x.email ? old.userId : undefined,
+      userId: old?.email === memberFields.email ? old.userId : undefined,
     };
     if (old) v.members[v.members.indexOf(old)] = member;
     else v.members.push(member);
+    return v;
+  }
+  if (action === "setPassword") {
+    if (a.role !== "super_admin")
+      throw new Error("Only Super Admin can set user passwords");
+    const x = z
+      .object({
+        target: z.enum(["member", "client", "owner"]),
+        id: id.optional().default(""),
+        password: z.string().min(4).max(128),
+      })
+      .parse(p);
+    const pwHash = hashPassword(x.password);
+    if (x.target === "owner") {
+      v.settings.adminPasswordHash = pwHash;
+    } else if (x.target === "member") {
+      const m = v.members.find((item) => item.id === x.id);
+      if (!m) throw new Error("Member not found");
+      m.passwordHash = pwHash;
+    } else if (x.target === "client") {
+      const c = v.clients.find((item) => item.id === x.id);
+      if (!c) throw new Error("Client not found");
+      c.passwordHash = pwHash;
+      v.members = (v.members || []).map((m) =>
+        m.role === "client" && m.clientId === c.id
+          ? { ...m, passwordHash: pwHash }
+          : m,
+      );
+    }
     return v;
   }
   if (action === "project") {
@@ -571,18 +724,71 @@ export function applyAuthorized(s, a, action, p) {
         name: text.min(1),
         description: text,
         due: date,
+        startDate: z.union([date, z.literal("")]).optional().default(""),
         visible: z.boolean(),
-        status: z.enum(["Active", "Completed", "Delayed", "On Hold"]).optional().default("Active"),
+        status: z
+          .enum([
+            "Active",
+            "Not started",
+            "In progress",
+            "At risk",
+            "Delayed",
+            "Completed",
+            "On Hold",
+            "Cancelled",
+          ])
+          .optional()
+          .default("Active"),
         budget: z.coerce.number().min(0).max(100000000).optional().default(0),
+        contractValue: z.coerce.number().min(0).max(100000000).optional().default(0),
         quotationId: id.optional().default(""),
         salesLeadId: id.optional().default(""),
+        projectManagerId: id.optional().default(""),
+        teamIds: z.array(id).max(50).optional().default([]),
+        serviceIds: z.array(id).max(50).optional().default([]),
+        recurring: z.boolean().optional().default(false),
+        milestones: z
+          .array(
+            z.object({
+              id: id.optional(),
+              title: text.min(1),
+              due: z.union([date, z.literal("")]).optional().default(""),
+              status: z.enum(["Pending", "In progress", "Completed"]).optional().default("Pending"),
+              amount: z.coerce.number().min(0).optional().default(0),
+              deliverableRequired: z.boolean().optional().default(true),
+            }),
+          )
+          .max(50)
+          .optional(),
       })
       .parse(p);
     if (!v.clients.some((c) => c.id === x.clientId))
       throw new Error("Client not found");
     const old = v.projects.find((t) => t.id === x.id);
     if (x.id && !old) throw new Error("Project not found");
-    const proj = { ...old, ...x, id: old?.id || crypto.randomUUID() };
+    if (x.status === "Completed" && old) {
+      const pTasks = v.tasks.filter((t) => t.projectId === old.id);
+      const pendingReviews = pTasks.some((t) => t.reviewState === "Submitted");
+      const incompleteMilestones = (x.milestones ?? old.milestones ?? []).some(
+        (m) => m.deliverableRequired !== false && m.status !== "Completed",
+      );
+      if (pendingReviews || incompleteMilestones) {
+        throw new Error(
+          "Cannot complete project while mandatory milestones or submitted reviews are pending",
+        );
+      }
+    }
+    const milestones = (x.milestones ?? old?.milestones ?? []).map((m) => ({
+      ...m,
+      id: m.id || crypto.randomUUID(),
+    }));
+    const proj = {
+      ...old,
+      ...x,
+      milestones,
+      contractValue: x.contractValue || x.budget || old?.contractValue || 0,
+      id: old?.id || crypto.randomUUID(),
+    };
     if (old) v.projects[v.projects.indexOf(old)] = proj;
     else v.projects.push(proj);
     return v;
@@ -592,15 +798,25 @@ export function applyAuthorized(s, a, action, p) {
     const x = z
       .object({
         id: id.optional(),
-        projectId: id,
+        projectId: id.optional().default(""),
+        clientId: id.optional().default(""),
         serviceId: id.optional(),
         title: text.min(1),
         description: text,
         assigneeId: id,
+        startDate: z.union([date, z.literal("")]).optional().default(""),
         due: date,
         priority: z.enum(["Normal", "High", "Urgent"]),
         visible: z.boolean(),
         publicSummary: text,
+        workCategory: z.enum(["Small", "Medium", "Large"]).optional(),
+        classificationOverrideReason: text.optional().default(""),
+        estimatedHours: z.coerce.number().min(0).max(1000).optional().default(0),
+        billable: z.boolean().optional().default(true),
+        billablePrice: z.coerce.number().min(0).max(100000000).optional().default(0),
+        costRate: z.coerce.number().min(0).max(1000000).optional().default(0),
+        overrideLeave: z.boolean().optional().default(false),
+        overrideReason: text.optional().default(""),
         referenceUrl: z
           .union([
             z
@@ -617,14 +833,32 @@ export function applyAuthorized(s, a, action, p) {
         reopen: z.boolean().optional(),
       })
       .parse(p);
-    if (!v.projects.some((t) => t.id === x.projectId))
-      throw new Error("Project not found");
+    if (x.projectId) {
+      if (!v.projects.some((t) => t.id === x.projectId))
+        throw new Error("Project not found");
+    } else if (!x.clientId || !v.clients.some((c) => c.id === x.clientId)) {
+      throw new Error("Select a project or a client for this work item");
+    }
     if (
       !v.members.some(
         (m) => m.id === x.assigneeId && m.role === "employee" && m.active,
       )
     )
       throw new Error("Select an active employee");
+    const leaveOverlap = findOverlappingLeave(
+      v.leaves || [],
+      x.assigneeId,
+      x.startDate || x.due,
+      x.due,
+    );
+    if (leaveOverlap && !x.overrideLeave) {
+      throw new Error(
+        `Employee has approved leave (${leaveOverlap.from} to ${leaveOverlap.to}). Enable override with a reason to assign.`,
+      );
+    }
+    if (leaveOverlap && x.overrideLeave && !x.overrideReason?.trim()) {
+      throw new Error("Provide a reason for overriding approved leave");
+    }
     const old = v.tasks.find((t) => t.id === x.id);
     if (x.id && !old) throw new Error("Task not found");
     const service = x.serviceId
@@ -639,10 +873,26 @@ export function applyAuthorized(s, a, action, p) {
       throw new Error(
         "Employee must save the active timer before reassigning or reopening work",
       );
-    const { correction, reopen, ...fields } = x;
+    const { correction, reopen, overrideLeave, overrideReason, ...fields } = x;
+    const proj = x.projectId ? v.projects.find((pr) => pr.id === x.projectId) : null;
+    const resolvedClientId = x.clientId || proj?.clientId || old?.clientId || "";
+    const assignmentHistory = [...(old?.assignmentHistory || [])];
+    if (!old || old.assigneeId !== x.assigneeId) {
+      assignmentHistory.push({
+        id: crypto.randomUUID(),
+        at: new Date().toISOString(),
+        fromId: old?.assigneeId || "",
+        toId: x.assigneeId,
+        byId: a.memberId,
+        byName: a.name,
+        reason: overrideReason || (old ? "Reassigned" : "Initial assignment"),
+      });
+    }
     const task = {
       ...old,
       ...fields,
+      clientId: resolvedClientId,
+      workCategory: x.workCategory || old?.workCategory || (x.projectId ? "Medium" : "Small"),
       serviceCode: service?.code || old?.serviceCode,
       serviceName: service?.name || old?.serviceName,
       reviewState: reopen
@@ -652,6 +902,7 @@ export function applyAuthorized(s, a, action, p) {
       id: old?.id || crypto.randomUUID(),
       status: reopen ? "In progress" : old?.status || "Pending",
       progress: reopen ? Math.min(old?.progress || 0, 99) : old?.progress || 0,
+      assignmentHistory,
       history: [...(old?.history || [])],
     };
     if (reopen && !correction?.trim())
@@ -681,6 +932,7 @@ export function applyAuthorized(s, a, action, p) {
             ? "Reassigned to " +
               v.members.find((m) => m.id === x.assigneeId)?.name
             : "",
+          overrideReason ? "Leave override: " + overrideReason : "",
         ]
           .filter(Boolean)
           .join("\n") || "Task details updated",
@@ -699,6 +951,157 @@ export function applyAuthorized(s, a, action, p) {
         (correction || task.description),
       task.id,
     );
+    pushNotification(v, {
+      title: `${old ? "Task updated" : "New task assigned"}: ${task.title}`,
+      message: `Due ${task.due} · ${task.priority} priority`,
+      category: "task",
+      targetMemberId: task.assigneeId,
+      linkTab: "My tasks",
+      entityId: task.id,
+      eventKey: `task-${task.id}-${task.history.length}`,
+    });
+    return v;
+  }
+  if (action === "convertTaskToProject") {
+    if (!manager) throw new Error("Only HR or Super Admin can convert tasks");
+    const x = z.object({ taskId: id.min(1), name: text.optional() }).parse(p);
+    const task = v.tasks.find((t) => t.id === x.taskId);
+    if (!task) throw new Error("Task not found");
+    if (task.projectId) throw new Error("Task is already part of a project");
+    if (!task.clientId) throw new Error("Task has no client assigned");
+    const newProj = {
+      id: crypto.randomUUID(),
+      clientId: task.clientId,
+      name: x.name?.trim() || `${task.title} (Project)`,
+      description: task.description || "",
+      due: task.due || today(),
+      visible: task.visible !== false,
+      status: "Active",
+      budget: Number(task.billablePrice) || 0,
+      contractValue: Number(task.billablePrice) || 0,
+      serviceIds: task.serviceId ? [task.serviceId] : [],
+      teamIds: task.assigneeId ? [task.assigneeId] : [],
+      milestones: [],
+      progress: task.progress || 0,
+    };
+    v.projects.push(newProj);
+    task.projectId = newProj.id;
+    task.workCategory = "Medium";
+    task.history = [
+      ...(task.history || []),
+      {
+        id: crypto.randomUUID(),
+        at: new Date().toISOString(),
+        actorId: a.memberId,
+        actorName: a.name,
+        kind: "Converted to project",
+        note: `Promoted to project "${newProj.name}"`,
+        status: task.status,
+        progress: task.progress,
+      },
+    ];
+    return v;
+  }
+  if (action === "payrollGenerate") {
+    if (!manager) throw new Error("Only HR or Super Admin can prepare payroll");
+    const x = z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }).parse(p);
+    v.payrolls ??= [];
+    const activeEmployees = v.members.filter(
+      (m) => m.active && (m.role === "employee" || m.role === "hr"),
+    );
+    let created = 0;
+    for (const m of activeEmployees) {
+      if (v.payrolls.some((pr) => pr.memberId === m.id && pr.month === x.month))
+        continue;
+      const draft = calculatePayrollDraft(v, m, x.month);
+      v.payrolls.push({
+        ...draft,
+        id: crypto.randomUUID(),
+        createdAt: new Date().toISOString(),
+        createdBy: a.name,
+      });
+      created++;
+    }
+    if (created === 0)
+      throw new Error(`Payroll drafts already exist for all active staff in ${x.month}`);
+    return v;
+  }
+  if (action === "payrollUpdate") {
+    if (!manager) throw new Error("Forbidden");
+    const x = z
+      .object({
+        id: id.min(1),
+        overtimeAmount: z.coerce.number().min(0).default(0),
+        bonuses: z.coerce.number().min(0).default(0),
+        reimbursements: z.coerce.number().min(0).default(0),
+        deductions: z.coerce.number().min(0).default(0),
+        advances: z.coerce.number().min(0).default(0),
+        notes: text.optional().default(""),
+      })
+      .parse(p);
+    v.payrolls ??= [];
+    const pr = v.payrolls.find((r) => r.id === x.id);
+    if (!pr) throw new Error("Payroll record not found");
+    if (pr.status === "Finalized")
+      throw new Error("Finalized payroll cannot be modified");
+    Object.assign(pr, x);
+    pr.netPay = Math.max(
+      0,
+      Math.round(
+        (Number(pr.grossPay) || 0) +
+          x.overtimeAmount +
+          x.bonuses +
+          x.reimbursements -
+          x.deductions -
+          x.advances,
+      ),
+    );
+    return v;
+  }
+  if (action === "payrollFinalize") {
+    if (a.role !== "super_admin")
+      throw new Error("Only Super Admin can authorize and finalize payroll");
+    const x = z.object({ id: id.min(1) }).parse(p);
+    v.payrolls ??= [];
+    const pr = v.payrolls.find((r) => r.id === x.id);
+    if (!pr) throw new Error("Payroll record not found");
+    if (pr.status === "Finalized")
+      throw new Error("Payroll already finalized");
+    pr.status = "Finalized";
+    pr.finalizedAt = new Date().toISOString();
+    pr.finalizedBy = a.name;
+    v.expenses ??= [];
+    if (!v.expenses.some((e) => e.payrollId === pr.id)) {
+      v.expenses.push({
+        id: crypto.randomUUID(),
+        payrollId: pr.id,
+        category: `Salary — ${pr.memberName} (${pr.month})`,
+        kind: "salary",
+        projectId: "",
+        memberId: pr.memberId,
+        amount: pr.netPay,
+        date: today(),
+        paymentMode: "Bank transfer",
+        reference: `PAY-${pr.month}-${pr.employeeCode || pr.memberId.slice(0, 6)}`,
+        notes: `Auto-synced from finalized payroll (${pr.daysPresent} days, ${pr.workedHours}h)`,
+      });
+    }
+    return v;
+  }
+  if (action === "markNotificationRead") {
+    const x = z.object({ id: id.min(1) }).parse(p);
+    v.notifications ??= [];
+    const n = v.notifications.find((item) => item.id === x.id);
+    if (n) {
+      n.readBy = Array.from(new Set([...(n.readBy || []), a.memberId]));
+    }
+    return v;
+  }
+  if (action === "markAllNotificationsRead") {
+    v.notifications ??= [];
+    v.notifications.forEach((n) => {
+      n.readBy = Array.from(new Set([...(n.readBy || []), a.memberId]));
+    });
     return v;
   }
   if (action === "dailyUpdate") {
