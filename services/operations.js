@@ -63,7 +63,13 @@ export function operationsAction(s, a, action, p) {
       start: z.string().regex(/^\d{2}:\d{2}$/),
       end: z.string().regex(/^\d{2}:\d{2}$/),
       note: text,
-      url: z.string().url().max(2000).refine(v => /^https?:\/\//.test(v)),
+      url: z
+        .union([
+          z.string().url().max(2000).refine(v => /^https?:\/\//.test(v)),
+          z.literal(''),
+        ])
+        .optional()
+        .default(''),
     }).parse(p);
     const d = today(),
       start = new Date(d + 'T' + x.start + ':00+05:30').getTime(),
@@ -148,8 +154,15 @@ export function operationsAction(s, a, action, p) {
     }
   } else if (action === 'ops:unassigned') {
     needEmployee();
-    const x = z.object({ serviceId: id, title: text, client: text }).parse(p);
-    if (!s.services.some(v => v.id === x.serviceId && v.active)) throw Error('Select an active service');
+    const x = z
+      .object({
+        serviceId: z.string().trim().max(120).optional().default(''),
+        title: text,
+        client: z.string().trim().max(2000).optional().default(''),
+      })
+      .parse(p);
+    if (x.serviceId && !s.services.some(v => v.id === x.serviceId && v.active))
+      throw Error('Select an active service');
     o.unassigned.push({ ...x, id: uid(), memberId: a.memberId, status: 'Pending', note: '', entries: [workEntry('Initial work')] });
     audit(a.memberId, 'Submitted unassigned work · ' + x.title);
   } else if (action === 'ops:resubmit') {

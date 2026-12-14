@@ -3,7 +3,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { stores } from "../models/db.js";
 import { verifyGoogleToken } from "../utils/google-token.js";
 import { HttpError } from "../utils/errors.js";
-import { verifyPassword } from "../utils/password.js";
+import { verifyPasswordAsync } from "../utils/password.js";
 
 export const token = () => randomBytes(32).toString("base64url");
 export const hash = (s) =>
@@ -201,7 +201,7 @@ export function authRoutes(db, config) {
     if (cleanEmail === config.adminEmail.toLowerCase()) {
       const adminHash = state?.settings?.adminPasswordHash;
       const validAdmin = adminHash
-        ? verifyPassword(cleanPassword, adminHash)
+        ? await verifyPasswordAsync(cleanPassword, adminHash)
         : cleanPassword === config.adminPassword;
       if (validAdmin) {
         user = {
@@ -224,7 +224,7 @@ export function authRoutes(db, config) {
           member.passwordHash ||
           (member.role === "client" ? client?.passwordHash : "");
         const validMember = effectiveHash
-          ? verifyPassword(cleanPassword, effectiveHash)
+          ? await verifyPasswordAsync(cleanPassword, effectiveHash)
           : cleanPassword === config.adminPassword;
         if (validMember) {
           user = {
@@ -236,7 +236,7 @@ export function authRoutes(db, config) {
         }
       } else if (client) {
         const validClient = client.passwordHash
-          ? verifyPassword(cleanPassword, client.passwordHash)
+          ? await verifyPasswordAsync(cleanPassword, client.passwordHash)
           : cleanPassword === config.adminPassword;
         if (validClient) {
           user = {

@@ -248,7 +248,7 @@ export function workforceAction(v, a, action, p) {
   }
   const x = z
     .object({
-      summary: text.min(1),
+      summary: text.optional().default(""),
       blocker: text.default(""),
       workKind: z.enum(["Initial work", "Correction"]),
       correctionNote: text.default(""),
@@ -263,6 +263,38 @@ export function workforceAction(v, a, action, p) {
     throw Error("Log requested changes as correction work");
   if (x.workKind === "Correction" && !x.correctionNote)
     throw Error("Describe the correction you completed");
+  if (!x.useTimer && !x.end?.trim()) {
+    if (x.status === "Completed")
+      throw Error("Provide End Time (IST) when marking task as Completed");
+    if (timer())
+      throw Error("Save your current timer before starting another task");
+    const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+    const start = time.parse(x.start);
+    const startIso = new Date(today() + "T" + start + ":00+05:30").toISOString();
+    if (Date.parse(startIso) > now.getTime())
+      throw Error("Start Time cannot be in the future");
+    v.timers.push({
+      memberId: a.memberId,
+      taskId: t.id,
+      runningSince: startIso,
+      startedAt: startIso,
+      segments: [],
+    });
+    t.status = x.status === "Pending" ? "In progress" : x.status;
+    t.progress = Math.min(99, x.progress);
+    t.history.push({
+      id: crypto.randomUUID(),
+      at: stamp,
+      actorId: a.memberId,
+      actorName: a.name,
+      kind: "Started work",
+      note: x.summary || "Started work session",
+      status: t.status,
+      progress: t.progress,
+    });
+    return v;
+  }
+  if (!x.summary.trim()) throw Error("Work summary is required");
   let segments = [];
   if (x.useTimer) {
     const tm = timer();

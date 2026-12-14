@@ -373,7 +373,8 @@ export function apply(s, action, input) {
         email: z.string().email(),
         phone: z
           .string()
-          .regex(/^\+?[0-9 ]{10,16}$/, "Enter phone with country code"),
+          .trim()
+          .regex(/^\+?[0-9\s-]{8,20}$/, "Enter a valid phone number (8–20 digits)"),
         address: txt,
         gst: txt,
         packageId: txt,
@@ -382,7 +383,7 @@ export function apply(s, action, input) {
         notes: txt,
         onboardingDate: z.union([date, z.literal("")]).optional(),
         whatsapp: z
-          .union([z.string().regex(/^\+?[0-9 ]{10,16}$/), z.literal("")])
+          .union([z.string().trim().regex(/^\+?[0-9\s-]{8,20}$/), z.literal("")])
           .optional(),
         serviceIds: z.array(id).max(100).optional(),
         industry: txt.optional(),
@@ -701,6 +702,10 @@ export function apply(s, action, input) {
   } else if (action === "removeExpense") {
     const x = z.object({ id }).parse(p);
     v.expenses = (v.expenses || []).filter((e) => e.id !== x.id);
+  } else if (action === "removeDocument") {
+    const x = z.object({ id }).parse(p);
+    const d = doc(x.id);
+    v.documents = v.documents.filter((item) => item.id !== d.id);
   } else if (action === "payment") {
     const x = z
       .object({

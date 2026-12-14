@@ -181,7 +181,18 @@ export function createApp(db, config) {
   });
 
   if (existsSync(frontendDistPath)) {
-    app.use(express.static(frontendDistPath, { index: false }));
+    app.use(
+      express.static(frontendDistPath, {
+        index: false,
+        setHeaders(res, filePath) {
+          if (/[\\/]assets[\\/]/.test(filePath)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          } else if (/\.(css|js|webp|png|jpe?g|svg|woff2?)$/i.test(filePath)) {
+            res.setHeader("Cache-Control", "public, max-age=86400");
+          }
+        },
+      }),
+    );
 
     const validSpaRoutes = [
       "",

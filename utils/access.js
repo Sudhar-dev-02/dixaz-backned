@@ -833,11 +833,11 @@ export function applyAuthorized(s, a, action, p) {
         reopen: z.boolean().optional(),
       })
       .parse(p);
-    if (x.projectId) {
-      if (!v.projects.some((t) => t.id === x.projectId))
-        throw new Error("Project not found");
-    } else if (!x.clientId || !v.clients.some((c) => c.id === x.clientId)) {
-      throw new Error("Select a project or a client for this work item");
+    if (x.projectId && !v.projects.some((t) => t.id === x.projectId)) {
+      throw new Error("Project not found");
+    }
+    if (x.clientId && !v.clients.some((c) => c.id === x.clientId)) {
+      throw new Error("Client not found");
     }
     if (
       !v.members.some(
@@ -875,7 +875,8 @@ export function applyAuthorized(s, a, action, p) {
       );
     const { correction, reopen, overrideLeave, overrideReason, ...fields } = x;
     const proj = x.projectId ? v.projects.find((pr) => pr.id === x.projectId) : null;
-    const resolvedClientId = x.clientId || proj?.clientId || old?.clientId || "";
+    const resolvedClientId = x.clientId || proj?.clientId || "";
+    const isClientWork = Boolean(x.projectId || resolvedClientId);
     const assignmentHistory = [...(old?.assignmentHistory || [])];
     if (!old || old.assigneeId !== x.assigneeId) {
       assignmentHistory.push({
@@ -892,9 +893,10 @@ export function applyAuthorized(s, a, action, p) {
       ...old,
       ...fields,
       clientId: resolvedClientId,
+      billable: isClientWork ? x.billable : x.billablePrice > 0,
       workCategory: x.workCategory || old?.workCategory || (x.projectId ? "Medium" : "Small"),
-      serviceCode: service?.code || old?.serviceCode,
-      serviceName: service?.name || old?.serviceName,
+      serviceCode: service ? service.code : "",
+      serviceName: service ? service.name : "",
       reviewState: reopen
         ? "Changes requested"
         : old?.reviewState || "Not submitted",
@@ -1212,6 +1214,7 @@ export function applyAuthorized(s, a, action, p) {
       "monthly",
       "expense",
       "removeExpense",
+      "removeDocument",
     ].includes(action)
   )
     return apply(v, action, p);

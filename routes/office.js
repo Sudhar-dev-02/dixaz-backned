@@ -1,4 +1,5 @@
 import { Router, json } from "express";
+import { ZodError } from "zod";
 import { currentUser, csrf } from "./auth.js";
 import { context, commit } from "../services/workspace.js";
 import { HttpError } from "../utils/errors.js";
@@ -61,10 +62,17 @@ export function officeRoutes(db, config) {
       try {
         state = applyAuthorized(c.state, c.actor, body.action, body.payload);
       } catch (e) {
-        throw new HttpError(
-          400,
-          e instanceof Error ? e.message : "Invalid action",
-        );
+        const msg =
+          e instanceof ZodError
+            ? e.issues
+                .map((i) =>
+                  (i.path?.length ? i.path.join(".") + ": " : "") + i.message,
+                )
+                .join("; ")
+            : e instanceof Error
+              ? e.message
+              : "Invalid action";
+        throw new HttpError(400, msg);
       }
       await commit(db, c.owner, c.revision, state);
       res.json({
