@@ -199,6 +199,7 @@ export function createApp(db, config) {
       "/",
       "/about",
       "/service",
+      "/category",
       "/contact",
       "/terms",
       "/privacy",
